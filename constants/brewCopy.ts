@@ -546,3 +546,10 @@ export function HANDOFF_ALREADY_SENT(when: string): string {
 }
 
 export const HANDOFF_TEA_UNSUPPORTED = "Tea brews cannot be sent to Beanconqueror.";
+
+/** Fork-only: the out-of-water alarm. What it says, and the one thing to tap. */
+export const WATER_ALARM = {
+    message: "Out of water. Fill the tank.",
+    silence: "SILENCE",
+    silenceLabel: "Silence the water alarm"
+} as const;

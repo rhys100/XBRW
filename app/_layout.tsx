@@ -13,6 +13,7 @@ import {ShareIntentProvider} from 'expo-share-intent';
 import SplashOverlay from '@/components/SplashOverlay';
 import {startMachineLink} from '@/hooks/useMachine';
 import LiveBrewBar from '@/components/LiveBrewBar';
+import WaterAlarm from '@/components/WaterAlarm';
 import RouteWatcher from '@/components/RouteWatcher';
 import {LiveBrewProvider} from '@/hooks/useLiveBrew';
 import {sharedBrewDatabase, sweepOnLaunch} from '@/hooks/useBrewHistory';
@@ -201,6 +202,8 @@ function AppFrame() {
                             screen a Back press came from. */}
                         <RouteWatcher/>
                         <LiveBrewBar/>
+                        {/* Fork-only: out of water mid-brew. */}
+                        <WaterAlarm/>
                         <Toasts/>
                         <StatusBar hidden={false} style={scheme === "light" ? "dark" : "light"}/>
                         {Platform.OS === "android" && <NavigationBar style="auto"/>}

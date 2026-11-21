@@ -52,6 +52,7 @@ jest.mock("@/components/XbrwToast", () => ({notify: jest.fn()}));
 jest.mock("@/components/LiveBrewBar", () => () => null);
 jest.mock("@/components/RouteWatcher", () => () => null);
 jest.mock("@/components/SplashOverlay", () => () => null);
+jest.mock("@/components/WaterAlarm", () => () => null);
 jest.mock("@/hooks/useMachine", () => ({startMachineLink: jest.fn()}));
 jest.mock("@/hooks/useRoasterForegroundSync", () => ({useRoasterForegroundSync: jest.fn()}));
 jest.mock("@/hooks/useBrewHistory", () => ({sharedBrewDatabase: jest.fn(), sweepOnLaunch: jest.fn()}));

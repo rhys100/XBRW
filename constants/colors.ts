@@ -507,3 +507,17 @@ export function resolveAppearance(supplied: AppearanceChoice): Appearance {
         })
     };
 }
+
+/**
+ * Fork-only: the out-of-water alarm's band.
+ *
+ * One fixed pair in both themes. It is said over whatever screen is open, so
+ * it cannot take its ground from a theme that screen may have recoloured, and
+ * amber already means the machine has stopped.
+ */
+export const waterAlarmColours = {
+    ground: "#B45309",
+    text: "#FFFFFF",
+    button: "#FFFFFF",
+    buttonText: "#7C2D12"
+} as const;
