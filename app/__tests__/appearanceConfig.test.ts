@@ -22,6 +22,6 @@ describe("native appearance configuration", () => {
             {backgroundColor: "#000000", image: "./assets/images/splash-icon.png", imageWidth: 200}
         ]);
         expect(config.expo.ios.bundleIdentifier).toBe("com.hessius.xbrwplusplus");
-        expect(config.expo.android.package).toBe("com.hessius.xbrwplusplus");
+        expect(config.expo.android.package).toBe("au.com.centralcoastcoffee.xbrwccc");
     });
 });

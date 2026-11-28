@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "XBRW++",
+    "name": "XBRW++ CCC",
     "slug": "xbrwplusplus",
     "owner": "hessius",
     "version": "2.2.0",
@@ -36,7 +36,7 @@
       "permissions": [
         "android.permission.NFC"
       ],
-      "package": "com.hessius.xbrwplusplus"
+      "package": "au.com.centralcoastcoffee.xbrwccc"
     },
     "web": {
       "bundler": "metro",

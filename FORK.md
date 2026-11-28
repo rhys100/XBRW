@@ -39,6 +39,7 @@ Test files and docs are left out of the file lists.
 | Add a catalogue coffee to a shelf with its bag | With bags on, ADD TO SHELF opens upstream's bag form filled from the catalogue (sizes, price, roast level and advice, name). The bag is made, linked and chosen once the recipe is shelved. | None (was in hessius's preview) | Never offered | Yes, rebuilt on hessius's bag model | `app/roasterCoffee.tsx`, `library/roasterBag.ts`, `components/BagSheet.tsx` (a `suggestedName` prop) |
 | Reorder the same bag size | A bag's REORDER opens the subscribed catalogue's buy link for the same size, else the coffee's page. | None (was in hessius's preview) | Never offered | Yes, on hessius's bag section | `components/BagManagement.tsx` |
 | Save as this dose | SAVE AS under the quick-edit explainer, in the editor and on the home sheet, writes the moved dose into the recipe (stages rescaled, bypass scaled by upstream's `scaleBypassForDose`). The editor writes at once only when nothing else waits for SAVE. | Was part of https://github.com/hessius/XBRW/pull/239 | Left out of #267, and #277 confirms no SAVE AS | Yes, rebuilt on #267's dose shortcuts | `library/quickEdit.ts` (`rescaleDose`, `recipeAtDose`, `canSaveDose`, `withoutDose`), `components/QuickEditPanel.tsx`, `app/editRecipe.tsx`, `app/index.tsx`, `hooks/useRecipeLibrary.ts` |
+| Own Android name and id | The Android app is named `XBRW++ CCC` with the package id `au.com.centralcoastcoffee.xbrwccc`, so it installs beside hessius's app (`com.hessius.xbrwplusplus`) and keeps its own data. The link schemes (`xbrw://`, `xbrecipewriter://`) are unchanged, so Android asks which app opens a link when both are installed. The iOS bundle id is untouched because no iOS build is made. On a merge from upstream, keep these two `app.json` lines. | None | Never offered | Yes | `app.json` (`name`, `android.package`), `app/__tests__/appearanceConfig.test.ts` |
 | Home roaster tests order | Keeps the home roaster tests above upstream's machine switching block, which leaks into later tests. | None | Never offered | Yes | `app/__tests__/index.test.tsx` |
 
 ## Defaults this build changes
@@ -133,5 +134,7 @@ shared checkout.
    this build.
 8. Point `ccc/main` at the new head and push it with `--force-with-lease`.
 9. Build the APK: `gh workflow run android-preview.yml --repo rhys100/XBRW -f ref=ccc/main`,
-   then check the release `preview-ccc-main` for the new asset.
+   then check the release `preview-ccc-main` for the new asset. The workflow keeps
+   this build's own name and id (`XBRW++ CCC`, `au.com.centralcoastcoffee.xbrwccc`).
+   Any branch that still has hessius's id is built as `XBRW++ Preview`.
 10. Update this file.
