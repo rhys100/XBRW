@@ -3,17 +3,27 @@
 const fs = require('fs');
 const path = require('path');
 
-const PACKAGE = 'com.hessius.xbrwplusplus.preview';
-const NAME = 'XBRW++ Preview';
+const UPSTREAM_PACKAGE = 'com.hessius.xbrwplusplus';
+let PACKAGE = 'com.hessius.xbrwplusplus.preview';
+let NAME = 'XBRW++ Preview';
 const SCHEMES = ['xbrecipewriter', 'xbrw'];
 
 const appJsonPath = path.resolve('app.json');
 const raw = JSON.parse(fs.readFileSync(appJsonPath, 'utf8'));
 const expo = raw.expo ?? raw;
 
-expo.name = NAME;
 expo.android = expo.android ?? {};
+// A branch with its own Android id (ccc/main is "XBRW++ CCC") already installs
+// beside the official app, so its name and id are kept as they are.
+if (expo.android.package && expo.android.package !== UPSTREAM_PACKAGE) {
+  PACKAGE = expo.android.package;
+  NAME = expo.name;
+}
+expo.name = NAME;
 expo.android.package = PACKAGE;
+// Later steps check the built app against this id.
+if (process.env.GITHUB_ENV) fs.appendFileSync(process.env.GITHUB_ENV, `PREVIEW_PACKAGE=${PACKAGE}
+`);
 
 // Keep both deep link schemes so links can be tested (Android shows a chooser).
 const schemes = Array.isArray(expo.scheme) ? expo.scheme : expo.scheme ? [expo.scheme] : [];

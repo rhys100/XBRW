@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
+      # The default. A branch with its own Android id keeps it: the rename step
+      # then writes that id here for the later steps.
       PREVIEW_PACKAGE: com.hessius.xbrwplusplus.preview
     steps:
       - name: Check out workflow helpers (main)
@@ -134,7 +136,7 @@ jobs:
 
           - Source branch: \`$REF\`
           - Commit: $SHA
-          - Package id: \`$PREVIEW_PACKAGE\` (installs alongside the official beta, it does not replace it)
+          - Package id: \`$PREVIEW_PACKAGE\` (installs alongside the official app, it does not replace it)
           - Signed with a debug key. Not from the Play Store and not an official release.
           - Deep links (\`xbrw://\`, \`xbrecipewriter://\`) will ask which app to open.
 
