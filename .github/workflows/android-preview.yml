@@ -76,11 +76,16 @@ jobs:
         working-directory: app
         run: |
           node ../ci-tools/.github/scripts/preview-app-config.js
+
+      # Its own step: the id the rename step chose is only set from here on.
+      - name: Check the resolved name and id
+        working-directory: app
+        run: |
           npx expo config --type public --json > /tmp/expo-config.json
           node -e '
             const c = require("/tmp/expo-config.json");
             console.log("Resolved:", c.name, c.android && c.android.package, JSON.stringify(c.scheme));
-            if (c.android.package !== process.env.PREVIEW_PACKAGE) { console.error("android.package was not overridden"); process.exit(1); }
+            if (c.android.package !== process.env.PREVIEW_PACKAGE) { console.error("android.package is not " + process.env.PREVIEW_PACKAGE); process.exit(1); }
           '
 
       - name: Expo prebuild (Android only)
