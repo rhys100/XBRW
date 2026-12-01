@@ -31,7 +31,7 @@
       "userInterfaceStyle": "automatic",
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive-icon.png",
-        "backgroundColor": "#000000"
+        "backgroundColor": "#FBF4EC"
       },
       "permissions": [
         "android.permission.NFC"
