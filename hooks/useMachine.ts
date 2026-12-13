@@ -561,7 +561,7 @@ export async function openLink(
             options.check?.();
             return;
         } catch (e) {
-            if (e instanceof RadioUnavailableError) throw e;
+            if (e instanceof RadioUnavailableError || e instanceof NoSavedMachineError) throw e;
             lastFailure = e as Error;
         }
     }
@@ -726,6 +726,7 @@ async function attemptLink(
         id = await scanForMachine();
         if (id === remembered) throw e;
         await machine.connect(id);
+        await refuseAnotherMachine(machine, store, remembered);
     }
     check?.();
     // Recovery reconnects a reserved owner, never selects or re-labels a machine.
@@ -760,6 +761,34 @@ async function attemptLink(
         // failure over a machine that is in fact connected.
         machine.note(`could not write down what the machine is — ${(error as Error).message}`);
     }
+}
+
+/**
+ * After a stale-id rescan, let the link go if the xBloom that answered is not
+ * the saved one.
+ *
+ * The rescan takes the first xBloom it hears. With one machine saved, the
+ * remembered id failing and a different xBloom answering is exactly what
+ * happens at home with only the work machine saved: the rescan reached the
+ * home machine, `rememberMachine` read it as the work machine under a new id,
+ * and re-pointed the work entry at it. The home machine then counted as saved,
+ * so Add a machine never offered it, and the work machine was lost.
+ *
+ * The serial is the machine's own name for itself, so it can tell a stale id
+ * from a different machine. Only a known serial that disagrees refuses: a
+ * saved entry with no serial yet, or a machine that has not said its own,
+ * keeps the stale-id recovery it always had.
+ */
+async function refuseAnotherMachine(machine: Machine, store: LinkStore, remembered: string): Promise<void> {
+    const saved = store.savedMachines?.().find((entry) => entry.id === remembered);
+    const expected = saved?.serial.trim().toUpperCase() ?? "";
+    const answered = machine.info?.serial.trim().toUpperCase() ?? "";
+    if (expected === "" || answered === "" || expected === answered) return;
+    machine.note(`another xBloom answered (serial ending ${answered.slice(-4)}) — not saved, letting it go`);
+    await machine.disconnect();
+    throw new NoSavedMachineError(
+        "Your saved xBloom is not in range. Another xBloom answered: add it in Settings to use it."
+    );
 }
 
 /**
