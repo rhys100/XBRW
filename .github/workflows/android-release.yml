@@ -1,0 +1,139 @@
+name: Android release (XBRW++ CCC)
+
+# Every update to ccc/main builds the XBRW++ CCC APK and publishes it as the
+# latest GitHub release, so customers always have a current download at:
+#   https://github.com/rhys100/XBRW/releases/latest/download/xbrw-ccc.apk
+# It can also be started by hand from the Actions tab (Run workflow, ccc/main).
+on:
+  push:
+    branches:
+      - ccc/main
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: What's new (shown in the release notes). Leave blank to list the commits.
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RELEASE_PACKAGE: au.com.centralcoastcoffee.xbrwccc
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Work out names
+        id: meta
+        run: |
+          version=$(node -p "require('./app.json').expo.version")
+          short=$(git rev-parse --short=7 HEAD)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=ccc-v$version-$short" >> "$GITHUB_OUTPUT"
+          echo "date=$(TZ=Australia/Sydney date '+%-d %b %Y')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check the app id
+        run: |
+          npx expo config --type public --json > /tmp/expo-config.json
+          node -e '
+            const c = require("/tmp/expo-config.json");
+            console.log("Resolved:", c.name, c.android && c.android.package, c.version);
+            if (c.android.package !== process.env.RELEASE_PACKAGE) { console.error("android.package is not " + process.env.RELEASE_PACKAGE); process.exit(1); }
+          '
+
+      - name: Expo prebuild (Android only)
+        env:
+          CI: '1'
+        run: npx expo prebuild --platform android --clean --no-install
+
+      - name: Check generated project
+        working-directory: android
+        run: |
+          grep -q "applicationId '$RELEASE_PACKAGE'\|applicationId \"$RELEASE_PACKAGE\"" app/build.gradle || { echo "applicationId is not $RELEASE_PACKAGE"; exit 1; }
+          # Same key as every earlier build, so a new one installs over the old one.
+          awk '/buildTypes \{/,/^    \}/' app/build.gradle | grep -A14 'release {' | grep -q 'signingConfig signingConfigs.debug' || { echo "Release is not signed with the usual key"; exit 1; }
+          sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8/' gradle.properties
+          sed -i 's/^reactNativeArchitectures=.*/reactNativeArchitectures=arm64-v8a/' gradle.properties
+
+      - name: Gradle assembleRelease
+        working-directory: android
+        env:
+          NODE_ENV: production
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          apk=$(ls android/app/build/outputs/apk/release/*.apk | head -n1)
+          cp "$apk" xbrw-ccc.apk
+          ls -l xbrw-ccc.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHA: ${{ steps.meta.outputs.sha }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHORT: ${{ steps.meta.outputs.short }}
+          DATE: ${{ steps.meta.outputs.date }}
+          NOTES: ${{ inputs.notes }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -n "$NOTES" ]; then
+            changes="$NOTES"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE" 2>/dev/null; then
+            changes=$(git log --no-merges --format='- %s' "$BEFORE..$SHA" | head -n 20)
+          else
+            changes=$(git log --no-merges --format='- %s' -n 5 "$SHA")
+          fi
+          cat > notes.md <<NOTES
+          XBRW++ CCC for Android: Central Coast Coffee's build of the xBloom recipe app.
+
+          **Download:** \`xbrw-ccc.apk\` below. This link always gets the newest build:
+          https://github.com/$GITHUB_REPOSITORY/releases/latest/download/xbrw-ccc.apk
+
+          **Install:** open the APK on your Android phone. If asked, allow your browser or file app to install unknown apps. A new build installs over the old one and keeps your recipes.
+
+          **What's new**
+          $changes
+
+          Version $VERSION, commit $SHORT. Sideloaded build, not from the Play Store.
+          NOTES
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" xbrw-ccc.apk -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md --latest
+          else
+            gh release create "$TAG" xbrw-ccc.apk -R "$GITHUB_REPOSITORY" \
+              --target "$SHA" --latest \
+              --title "XBRW++ CCC $VERSION ($DATE)" --notes-file notes.md
+          fi
+          echo "Release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
