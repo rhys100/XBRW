@@ -388,6 +388,42 @@ describe("adding a machine", () => {
         expect(settings.get("machineDeviceId")).toBe("WORK");
     });
 
+    it("at home with only work saved, launch leaves work alone and home can still be added", async () => {
+        const settings = memory({machineDeviceId: "WORK", savedMachines: serialiseSavedMachines([
+            entry("WORK", {label: "Work", serial: "J15WORK00001"})
+        ])});
+        const {transport, machine, store} = rig(settings, heard("HOME"));
+        transport.refuseIds = ["WORK"];
+        transport.infoReply = machineInfoFrame({serial: "J15HOME00002"});
+
+        await expect(openLink(machine, store, granted, instant)).rejects.toThrow("Another xBloom answered");
+
+        expect(machine.isConnected()).toBe(false);
+        expect(loadSavedMachines(settings).map((saved) => [saved.id, saved.label, saved.serial]))
+            .toEqual([["WORK", "Work", "J15WORK00001"]]);
+        expect(settings.get("machineDeviceId")).toBe("WORK");
+
+        const found = await findUnsavedMachines(machine, settings, granted);
+        expect(found.map((machineFound) => machineFound.id)).toEqual(["HOME"]);
+        transport.refuseIds = [];
+        await addMachine(machine, settings, "HOME", granted, instant);
+        expect(loadSavedMachines(settings).map((saved) => saved.id)).toEqual(["WORK", "HOME"]);
+    });
+
+    it("still follows the one saved machine to a new id when its serial matches", async () => {
+        const settings = memory({machineDeviceId: "OLD", savedMachines: serialiseSavedMachines([
+            entry("OLD", {label: "Home", serial: "J15HOME00002"})
+        ])});
+        const {transport, machine, store} = rig(settings, heard("NEW"));
+        transport.refuseIds = ["OLD"];
+        transport.infoReply = machineInfoFrame({serial: "J15HOME00002"});
+
+        await openLink(machine, store, granted, instant);
+
+        expect(loadSavedMachines(settings).map((saved) => [saved.id, saved.label]))
+            .toEqual([["NEW", "Home"]]);
+    });
+
     it("will not add a machine twice", async () => {
         const settings = cafe();
         const {machine} = rig(settings, heard("bar-1"));
