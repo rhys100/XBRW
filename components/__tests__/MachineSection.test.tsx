@@ -6,7 +6,7 @@ import MachineSection from "@/components/MachineSection";
 import {notify} from "@/components/XbrwToast";
 import {machineColours, palette} from "@/constants/colors";
 import {chooseMachine, __resetSharedMachine} from "@/hooks/useMachine";
-import {FakeTransport} from "@/library/machine/__tests__/FakeTransport";
+import {FakeTransport, machineInfoFrame} from "@/library/machine/__tests__/FakeTransport";
 import Machine from "@/library/machine/Machine";
 import {Settings} from "@/library/Settings";
 import {serialiseSavedMachines} from "@/library/machine/savedMachines";
@@ -574,6 +574,8 @@ describe("one card per saved machine", () => {
         const machine = new Machine(transport, {frameGapMs: 0});
         await machine.connect("WORK");
         expect(machine.linkedDeviceId).toBe("WORK");
+        // Home answers with the serial saved against it, as a real Home would.
+        transport.infoReply = machineInfoFrame({serial: "J15A01D48H051"});
         mockLink.choose.mockImplementation(id => chooseMachine(
             machine, settings, id, async () => ({granted: true}), {wait: async () => {}}
         ));
