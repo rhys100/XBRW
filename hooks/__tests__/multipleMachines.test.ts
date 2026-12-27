@@ -424,6 +424,71 @@ describe("adding a machine", () => {
             .toEqual([["NEW", "Home"]]);
     });
 
+    it("unhooks a work entry an older build re-pointed at home, so home can be added", async () => {
+        // What an older build left: the Work entry, Work's serial, Home's id.
+        const settings = memory({machineDeviceId: "HOME", savedMachines: serialiseSavedMachines([
+            entry("HOME", {label: "Work", serial: "J15WORK00001", colour: 2})
+        ])});
+        const {transport, machine, store} = rig(settings, heard("HOME"));
+        transport.infoReply = machineInfoFrame({serial: "J15HOME00002"});
+
+        await expect(openLink(machine, store, granted, instant)).rejects.toThrow("Another xBloom answered");
+
+        expect(machine.isConnected()).toBe(false);
+        expect(loadSavedMachines(settings).map((saved) => [saved.id, saved.label, saved.colour]))
+            .toEqual([["detached:J15WORK00001", "Work", 2]]);
+        expect(settings.get("machineDeviceId")).toBe("detached:J15WORK00001");
+
+        const found = await findUnsavedMachines(machine, settings, granted);
+        expect(found.map((machineFound) => machineFound.id)).toEqual(["HOME"]);
+        await addMachine(machine, settings, "HOME", granted, instant);
+        expect(loadSavedMachines(settings).map((saved) => [saved.id, saved.label]))
+            .toEqual([["detached:J15WORK00001", "Work"], ["HOME", ""]]);
+    });
+
+    it("gives the unhooked entry back to its own machine when it is the only one saved", async () => {
+        const settings = memory({machineDeviceId: "detached:J15WORK00001", savedMachines: serialiseSavedMachines([
+            entry("detached:J15WORK00001", {label: "Work", serial: "J15WORK00001"})
+        ])});
+        const {transport, machine, store} = rig(settings, heard("WORK"));
+        transport.infoReply = machineInfoFrame({serial: "J15WORK00001"});
+
+        await openLink(machine, store, granted, instant);
+
+        expect(transport.connectedTo).toBe("WORK");
+        expect(loadSavedMachines(settings).map((saved) => [saved.id, saved.label]))
+            .toEqual([["WORK", "Work"]]);
+        expect(settings.get("machineDeviceId")).toBe("WORK");
+    });
+
+    it("folds a machine added at the unhooked entry's machine back into that entry", async () => {
+        const settings = memory({machineDeviceId: "HOME", savedMachines: serialiseSavedMachines([
+            entry("detached:J15WORK00001", {label: "Work", serial: "J15WORK00001"}),
+            entry("HOME", {label: "Home", serial: "J15HOME00002"})
+        ])});
+        const {transport, machine} = rig(settings, heard("WORK"));
+        transport.infoReply = machineInfoFrame({serial: "J15WORK00001"});
+
+        await addMachine(machine, settings, "WORK", granted, instant);
+
+        expect(loadSavedMachines(settings).map((saved) => [saved.id, saved.label]))
+            .toEqual([["WORK", "Work"], ["HOME", "Home"]]);
+        expect(settings.get("machineDeviceId")).toBe("WORK");
+    });
+
+    it("offers an unsaved machine the phone is linked to, though a linked machine does not advertise", async () => {
+        const settings = memory({machineDeviceId: "WORK", savedMachines: serialiseSavedMachines([
+            entry("WORK", {label: "Work"})
+        ])});
+        const {transport, machine} = rig(settings, heard("HOME"));
+        await machine.connect("HOME");
+        transport.devices = [];
+
+        const found = await findUnsavedMachines(machine, settings, granted);
+
+        expect(found.map((machineFound) => machineFound.id)).toEqual(["HOME"]);
+    });
+
     it("will not add a machine twice", async () => {
         const settings = cafe();
         const {machine} = rig(settings, heard("bar-1"));

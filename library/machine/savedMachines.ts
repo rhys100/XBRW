@@ -314,6 +314,23 @@ export function replaceSavedMachineId(
     return machines.map((machine) => machine.id === from ? {...machine, id: to} : machine);
 }
 
+/**
+ * The id a saved entry is given once its own id is found to reach another
+ * machine (`detachSavedMachine`).
+ *
+ * Not a Bluetooth identifier, so nothing connects to it and no scan hears it.
+ * It carries the serial, which is how the entry's own machine claims it back.
+ */
+const DETACHED_PREFIX = "detached:";
+
+export function detachedMachineId(serial: string): string {
+    return `${DETACHED_PREFIX}${serial.trim().toUpperCase()}`;
+}
+
+export function isDetachedMachineId(id: string): boolean {
+    return id.startsWith(DETACHED_PREFIX);
+}
+
 /** Move an entry to the top, which is what makes it the default. */
 export function makeDefaultMachine(machines: readonly SavedMachine[], id: string): SavedMachine[] {
     const chosen = machines.find((machine) => machine.id === id);
