@@ -32,6 +32,7 @@ import {
 } from "@/library/machine/errors";
 import {
     bestSavedMachine,
+    isDetachedMachineId,
     machineLabel,
     scanVerdict,
     unsavedMachines,
@@ -42,6 +43,7 @@ import {
     addAndActivateMachine,
     forgetSavedMachine,
     loadSavedMachines,
+    detachSavedMachine,
     recordSerial,
     rememberMachine,
     restoreMachineInUse
@@ -137,7 +139,8 @@ export function settingsStore(settings: Settings = sharedSettings()): LinkStore 
         recordMachine: (reading) => applyMachineReading(settings, reading),
         savedMachines: () => loadSavedMachines(settings),
         chosenId: () => chosenThisSession,
-        recordSerial: (id, serial) => recordSerial(settings, id, serial)
+        recordSerial: (id, serial) => recordSerial(settings, id, serial),
+        detachMachine: (id) => detachSavedMachine(settings, id)
     };
 }
 
@@ -170,6 +173,8 @@ export type LinkStore = {
     chosenId?: () => string;
     /** Keep the serial a machine reported against its saved entry. */
     recordSerial?: (id: string, serial: string) => void;
+    /** Unhook a saved entry from an id that reaches another machine. See `detachSavedMachine`. */
+    detachMachine?: (id: string) => void;
 };
 
 /** How a caller overrides the retrying, which is only ever a test. */
@@ -710,11 +715,15 @@ async function attemptLink(
     machine.note(remembered === ""
         ? "no machine remembered — scanning"
         : `using the remembered machine ${remembered}`);
-    // The remembered id first, so a returning user pays for no scan.
-    let id = remembered === "" ? await scanForMachine() : remembered;
+    // The remembered id first, so a returning user pays for no scan. A
+    // detached entry has no id to try, so it goes straight to the rescan, and
+    // the serial check below says whether the machine heard is its own.
+    const detached = remembered !== "" && isDetachedMachineId(remembered);
+    let id = remembered === "" || detached ? await scanForMachine() : remembered;
     try {
         check?.();
         await machine.connect(id);
+        if (detached) await refuseAnotherMachine(machine, store, remembered);
     } catch (e) {
         if (e instanceof RadioUnavailableError) throw e;
         if (target !== undefined) throw e;
@@ -731,6 +740,7 @@ async function attemptLink(
     check?.();
     // Recovery reconnects a reserved owner, never selects or re-labels a machine.
     if (recoveryOnly) return;
+    if (id === remembered) await refuseAnotherMachine(machine, store, remembered, true);
     // Remembering now comes before the reading. Remembering is what makes this
     // machine the active one, and the reading is written to the active
     // machine's keys: in the old order, a switch from Home to Work would have
@@ -778,14 +788,27 @@ async function attemptLink(
  * from a different machine. Only a known serial that disagrees refuses: a
  * saved entry with no serial yet, or a machine that has not said its own,
  * keeps the stale-id recovery it always had.
+ *
+ * With `detach`, the connect went straight to the saved id and still found
+ * another machine. That is an entry a build without this check re-pointed,
+ * and it is unhooked from that id (`detachSavedMachine`).
  */
-async function refuseAnotherMachine(machine: Machine, store: LinkStore, remembered: string): Promise<void> {
+async function refuseAnotherMachine(
+    machine: Machine, store: LinkStore, remembered: string, detach = false
+): Promise<void> {
     const saved = store.savedMachines?.().find((entry) => entry.id === remembered);
     const expected = saved?.serial.trim().toUpperCase() ?? "";
     const answered = machine.info?.serial.trim().toUpperCase() ?? "";
     if (expected === "" || answered === "" || expected === answered) return;
     machine.note(`another xBloom answered (serial ending ${answered.slice(-4)}) — not saved, letting it go`);
     await machine.disconnect();
+    // The saved id itself reached the other machine: the entry was re-pointed
+    // by the rescan before it checked serials. Unhook it, so the machine it
+    // reached can be added, and its own machine takes it back by serial.
+    if (detach) {
+        store.detachMachine?.(remembered);
+        machine.note(`saved machine ${remembered} pointed at another xBloom — unhooked it`);
+    }
     throw new NoSavedMachineError(
         "Your saved xBloom is not in range. Another xBloom answered: add it in Settings to use it."
     );
@@ -866,7 +889,14 @@ export async function findUnsavedMachines(
     await requirePermission(ensurePermission);
     machine.note("adding a machine — looking for ones that are not saved");
     const found = await exclusiveScan(machine, () => "continue", ADD_SCAN_SECONDS, true);
-    return unsavedMachines(found, loadSavedMachines(settings));
+    // A machine holding the link does not advertise, so a scan never hears
+    // it. If it is not saved, it is the one machine certainly in range, and
+    // Add must still offer it.
+    const linked = machine.linkedDeviceId;
+    const heard = linked !== null && !found.some((entry) => entry.id === linked)
+        ? [{id: linked, name: machine.advertisedName}, ...found]
+        : found;
+    return unsavedMachines(heard, loadSavedMachines(settings));
 }
 
 /**

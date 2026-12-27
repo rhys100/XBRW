@@ -18,7 +18,7 @@ import {
 } from "@/hooks/useMachine";
 import {useSavedMachines} from "@/hooks/useSavedMachines";
 import {sharedSettings} from "@/hooks/useSetting";
-import {FakeTransport, olderFirmwareInfoFrame} from "@/library/machine/__tests__/FakeTransport";
+import {FakeTransport, machineInfoFrame, olderFirmwareInfoFrame} from "@/library/machine/__tests__/FakeTransport";
 import Machine from "@/library/machine/Machine";
 import {modelFromSerial} from "@/library/machine/machineModel";
 import {loadSavedMachines, recordSerial} from "@/library/machine/savedMachineSettings";
@@ -139,6 +139,9 @@ it("lets go of the link only for an explicit switch or the app going away", asyn
     transport.emit(olderFirmwareInfoFrame());
     expect(disconnects).not.toHaveBeenCalled();
 
+    // Home reports its own serial, the one saved against it. A machine that
+    // reported Work's would be another xBloom under Home's id, and unhooked.
+    transport.infoReply = machineInfoFrame({serial: "J15A02A45H051"});
     await chooseMachine(machine, settings(), "HOME", granted, instant);
     expect(disconnects).toHaveBeenCalledTimes(1);
     expect(connects).toHaveBeenCalledTimes(2);
