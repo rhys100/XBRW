@@ -149,14 +149,15 @@ it("disables tools when disconnected, and uses identical destinations when conne
     expect(s.radio.sent).toEqual([]);
     await home.unmount();
 
-    // When connected, tools are enabled and navigate identically from panel and home page
+    // When connected, tools are enabled; panel opens inline then expands to the identical destination as home page
     mockStatus = "connected";
     const connectedPanel = await renderWithProviders(<MachinePanel open status="connected" accent={palette.success}
         vitals={null} now={0} onRefreshWater={async () => false} onConnect={jest.fn()}
-        machineId={kitchen.id}/>);
+        machineId={kitchen.id} machineSerial={kitchen.serial} controls={s.controls}/>);
     for (const tool of ["Grind", "Scale", "Pour"]) {
         expect(screen.getByRole("button", {name: tool})).toBeEnabled();
         await press(tool);
+        await press("Expand to full screen");
     }
     const destinations = ["grind", "scale", "pour"].map(tool => ({
         pathname: "/machineTool", params: {machineId: kitchen.id, tool}
@@ -320,4 +321,17 @@ it("does not turn a no-saved-machine link into a nearby-machine lookup", async (
     expect(screen.getByText(/Invalid machine link/)).toBeTruthy();
     expect(mockChoose).not.toHaveBeenCalled();
     expect(s.radio.sent).toEqual([]);
+});
+
+it("displays resolved studio model when 40521 model bytes are empty on J15 hardware", async () => {
+    const s = await prepare();
+    const studio: SavedMachine = {
+        id: settingIdentity.deviceId, serial: "J15A01B5AF231", label: "Studio", model: "studio",
+        modelString: "", advertisedName: "XBLOOM 5AF231"
+    };
+    save([studio], studio.id);
+    await act(async () => s.radio.emit(machineInfoFrame({serial: studio.serial, model: "", firmware: "V12.0D.500"})));
+    await renderWithProviders(<MachineHomeScreen controls={s.controls}/>);
+    expect(screen.getByText("Reported model: studio")).toBeTruthy();
+    expect(screen.getByText("Firmware: V12.0D.500")).toBeTruthy();
 });

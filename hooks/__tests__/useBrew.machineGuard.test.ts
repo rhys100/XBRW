@@ -9,7 +9,7 @@
 import {act, renderHook} from "@testing-library/react-native";
 
 import {useBrew} from "@/hooks/useBrew";
-import {__resetSharedMachine, chooseMachine} from "@/hooks/useMachine";
+import {__resetSharedMachine, chooseMachine, connectRememberedMachine, settingsStore} from "@/hooks/useMachine";
 import {sharedSettings} from "@/hooks/useSetting";
 import {FakeTransport, machineInfoFrame} from "@/library/machine/__tests__/FakeTransport";
 import {status} from "@/library/machine/__tests__/protocolFixtures";
@@ -160,11 +160,29 @@ describe("one machine saved", () => {
         await act(async () => { await result.current.brew(coffee()); });
 
         expect(result.current.error).toBe(
-            "This xBloom is not your saved machine (serial ending 0001), so nothing was sent. "
-            + "Check yours is on and nearby, then press BREW again."
+            // Fork (ccc/main): the link itself lets the stranger go, before BREW compares serials.
+            "Your saved xBloom is not in range. Another xBloom answered: add it in Settings to use it."
         );
         expect(BREW_COMMANDS_SEEN(transport, connectOnly)).toEqual([]);
         // The saved machine still names Home, with Home's serial.
+        expect(sharedSettings().get("machineDeviceId")).toBe("HOME");
+        expect(sharedSettings().get("savedMachines")).toContain("J15HOME00001");
+        expect(sharedSettings().get("savedMachines")).not.toContain("STRANGER");
+    });
+
+    it("does not hand the saved machine to another xBloom that the launch connect finds", async () => {
+        // At the other site, with the app opened and nobody pressing BREW: Home's id answers
+        // nothing, the rescan hears the xBloom in the room, and the saved entry must stay Home's.
+        const transport = new FakeTransport();
+        transport.refuseIds = ["HOME"];
+        transport.devices = [{id: "STRANGER", name: "XBLOOM"}];
+        const machine = new Machine(transport, {frameGapMs: 0});
+
+        await connectRememberedMachine(machine, settingsStore(), async () => ({granted: true} as const));
+
+        // Fork (ccc/main): let go rather than kept, because a connected xBloom does not
+        // advertise, and Add a machine lists only what a scan hears.
+        expect(transport.connectedTo).toBeNull();
         expect(sharedSettings().get("machineDeviceId")).toBe("HOME");
         expect(sharedSettings().get("savedMachines")).toContain("J15HOME00001");
         expect(sharedSettings().get("savedMachines")).not.toContain("STRANGER");
