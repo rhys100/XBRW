@@ -8,7 +8,7 @@ the branch, ownership or destructive-action gates here.
 
 ## Current integration base
 
-The active development line is `develop`; the next planned version is 2.2.0.
+The active development line is `develop`; the next planned version is 2.3.0.
 Task branches start from a freshly fetched, pinned `origin/develop` commit.
 The shipped 2.1.0 source is tagged `v2.1.0` and was reconciled into develop
 before promotion to main. Use the ordinary task/PR workflow; do not recreate
@@ -33,6 +33,18 @@ not by a branch name or an `app.json` version alone.
 - Give any subagent the same rules, exact task worktree and bounded ownership.
   Do not launch agents, competing hardware clients or heavy parallel test runs
   merely because the work could be split.
+
+## Brainstorming and visual mockups
+
+- Never leave brainstorming HTML mockups solely in `/tmp`, ephemeral agent
+  session directories, or `.superpowers/` (which is gitignored in this
+  repository).
+- Always save every generated brainstorming HTML mockup and visual preview (both
+  intermediate options and final approved views) into a git-tracked directory or
+  visual spec file alongside the design document under `docs/superpowers/specs/`
+  (for example `docs/superpowers/specs/YYYY-MM-DD-<topic>-visual/` or
+  `docs/superpowers/specs/YYYY-MM-DD-<topic>-visual.html`) and commit them on the
+  task branch.
 
 ## Checkpoints and handoff
 

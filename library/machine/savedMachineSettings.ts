@@ -3,6 +3,8 @@ import type {Settings} from "@/library/Settings";
 import {asMachineModel, modelFromSerial} from "./machineModel";
 import {
     addSavedMachine,
+    detachedMachineId,
+    isDetachedMachineId,
     replaceSavedMachineId,
     resolveSavedMachines,
     serialiseSavedMachines,
@@ -101,23 +103,32 @@ export function addAndActivateMachine(settings: Store, entry: SavedMachine): voi
  *    stale-id fallback `attemptLink` has always had. Same machine, new id: it
  *    keeps its name and place. Only ever reached with one machine saved,
  *    because with two or more the link never connects to anything it did not
- *    pick from the list (see `openLink`).
+ *    pick from the list (see `openLink`). When both serials are known and
+ *    differ it is a different machine, so nothing is renamed: the saved entry
+ *    keeps its id, and the machine in front of the user can be added from the
+ *    Add sheet like any other.
  * 3. Anything else is a first pairing. It is added at the end of the order
  *    with the model the user has already chosen, so somebody pairing for the
  *    first time sees exactly what they saw before this list existed.
  */
-export function rememberMachine(settings: Store, id: string): void {
+export function rememberMachine(settings: Store, id: string, serial = ""): boolean {
     const previous = settings.get("machineDeviceId");
     let machines = loadSavedMachines(settings);
     if (machines.some((machine) => machine.id === id)) {
         activateSavedMachine(settings, id);
-        return;
+        return true;
     }
     if (previous !== "" && machines.length === 1 && machines[0].id === previous) {
+        // A serial does not change. Two different ones are two machines, and the
+        // stale-id rescan has only found a neighbour's (or the other site's) xBloom.
+        // Renaming the saved entry to it would hand Work's profile to Home's machine.
+        const kept = machines[0].serial.trim();
+        const heard = serial.trim();
+        if (kept !== "" && heard !== "" && kept !== heard) return false;
         machines = replaceSavedMachineId(machines, previous, id);
         settings.set("savedMachines", serialiseSavedMachines(machines));
         settings.set("machineDeviceId", id);
-        return;
+        return true;
     }
     machines = addSavedMachine(machines, {
         id,
@@ -129,6 +140,7 @@ export function rememberMachine(settings: Store, id: string): void {
     });
     settings.set("savedMachines", serialiseSavedMachines(machines));
     activateSavedMachine(settings, id);
+    return true;
 }
 
 /**
@@ -147,6 +159,7 @@ export function rememberMachine(settings: Store, id: string): void {
 export function recordSerial(settings: Store, id: string, serial: string): void {
     const trimmed = serial.trim();
     if (trimmed === "") return;
+    if (reclaimDetachedMachine(settings, id, trimmed)) return;
     const machines = loadSavedMachines(settings);
     const entry = machines.find((machine) => machine.id === id);
     if (entry === undefined) return;
@@ -212,4 +225,57 @@ export function forgetSavedMachine(settings: Store, id: string): string {
     // because the keys still name it.
     setActiveKeys(settings, machines[0]);
     return machines[0].id;
+}
+
+/**
+ * Unhook a saved entry from an id that turned out to reach another machine.
+ *
+ * Only a build without the serial check can have caused it: with one machine
+ * saved, a failed connect rescanned, reached a second xBloom, and re-pointed
+ * the entry at it. The entry keeps its name, colour, place and serial, and
+ * takes an id nothing connects to (`detachedMachineId`). The machine it was
+ * pointed at is then unsaved, so Add a machine offers it, and the entry's own
+ * machine claims it back by serial (`reclaimDetachedMachine`).
+ *
+ * An entry with no serial cannot be told apart from its machine, so it is left
+ * alone. Returns whether anything changed.
+ */
+export function detachSavedMachine(settings: Store, id: string): boolean {
+    const machines = loadSavedMachines(settings);
+    const entry = machines.find((machine) => machine.id === id);
+    if (entry === undefined || entry.serial.trim() === "") return false;
+    const detached = detachedMachineId(entry.serial);
+    if (machines.some((machine) => machine.id === detached)) return false;
+    settings.set("savedMachines", serialiseSavedMachines(
+        machines.map((machine) => machine.id === id ? {...machine, id: detached} : machine)));
+    if (settings.get("machineDeviceId") === id) settings.set("machineDeviceId", detached);
+    return true;
+}
+
+/**
+ * Give a detached entry its machine back, once that machine is connected
+ * under `id` and has said its serial.
+ *
+ * If `id` was just added as a new entry (Add a machine, at the detached
+ * entry's machine), the new entry goes and the detached one takes its id,
+ * so the user keeps the name and place they gave it.
+ *
+ * Returns whether a detached entry was reclaimed.
+ */
+function reclaimDetachedMachine(settings: Store, id: string, serial: string): boolean {
+    if (isDetachedMachineId(id)) return false;
+    const detached = detachedMachineId(serial);
+    const machines = loadSavedMachines(settings);
+    if (!machines.some((machine) => machine.id === detached)) return false;
+    const active = settings.get("machineDeviceId");
+    const next = machines
+        .filter((machine) => machine.id !== id)
+        .map((machine) => machine.id === detached ? {...machine, id} : machine);
+    settings.set("savedMachines", serialiseSavedMachines(next));
+    if (active === id || active === detached) {
+        const entry = next.find((machine) => machine.id === id)!;
+        settings.set("machineDeviceId", id);
+        if (settings.get("machineModel") !== entry.model) settings.set("machineModel", entry.model);
+    }
+    return true;
 }

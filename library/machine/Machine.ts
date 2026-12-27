@@ -11,10 +11,13 @@ import type {SlotAcquireOptions, SlotIdentity} from "@/library/slots/slotWriter"
 import {sameBytes} from "@/library/slots/slotModel";
 
 import {BrewOwnershipError, BrewUploadError, ControlOperationError, RadioUnavailableError, SlotOperationError} from "./errors";
-import type {ControlIdentity, ToolId} from "./controlModel";
+import {
+    LOW_WATER_POUR_MESSAGE, MACHINE_WARNING_CONTROL_MESSAGE, NO_BEANS_CONTROL_MESSAGE, NO_WATER_CONTROL_MESSAGE,
+    type ControlIdentity, type ToolId
+} from "./controlModel";
 import type {ControlRecoverySnapshot, ControlRecoveryStore, ControlTerminalProof} from "./controlRecovery";
 
-import {frameLogText, historyLine} from "./frameLog";
+import {frameLogText, historyLine, stateName} from "./frameLog";
 import {
     ascii,
     buildBypassDose,
@@ -49,7 +52,7 @@ export type SlotSession = {
     release: (safe: boolean) => void;
 };
 
-export type ControlPurpose = ToolId | "setting" | "recovery";
+export type ControlPurpose = ToolId | "setting" | "recovery" | "exit";
 export type ControlSession = {
     check: () => void;
     /** Only a future qualified adapter may supply frames; no encoders are provided here. */
@@ -286,6 +289,11 @@ export default class Machine {
     public state: number | null = null;
     /** When `state` was last heard, as a wall clock. 0 means never. */
     private stateAt = 0;
+    private controlStateProbe: Promise<void> | null = null;
+    private controlStateAbort: (() => void) | null = null;
+    private static readonly TOOL_IDLE_OR_BOOT_STATES: ReadonlySet<number> = new Set([
+        0x02, 0x04, 0x05, MACHINE_STATE.LOADING
+    ]);
 
     /**
      * What the link has been doing, oldest first.
@@ -317,6 +325,10 @@ export default class Machine {
     private backgrounded = false;
     private connectedId: string | null = null;
     private unsettledCommand = false;
+    private lastControlTxAt = 0;
+    private controlStateSeen = false;
+    private recentControlPurpose: ControlPurpose | null = null;
+    private faultClearedByWaterEvent = false;
     private controlStore: ControlRecoveryStore | undefined;
     private controlSession: {token: symbol; invalidate: (error: Error) => void} | null = null;
 
@@ -351,8 +363,330 @@ export default class Machine {
         return snapshot?.marker?.deviceId ?? null;
     }
 
+    private controlProbeBlocked(generation: number, ignoreOp?: {generation: number}): boolean {
+        if (generation !== this.generation || !this.isConnected() || this.backgrounded
+            || this.controlSession !== null || this.slotSession !== null
+            || this.controlStore?.blocker != null
+            || (this.connectedId !== null && this.slotStore?.read(this.connectedId).journal != null)
+            || this.unsettledCommand || isActiveBrewPhase(this.phase)
+            || this.phase.name === "lostContact") {
+            return true;
+        }
+        for (const operation of this.ordinaryOperations) {
+            if (operation !== ignoreOp && operation.generation === generation) return true;
+        }
+        return false;
+    }
+
+    get tankWaterPresent(): boolean | null {
+        return this.waterPresent;
+    }
+
+    private hasLowWaterTank(): boolean {
+        if (this.info === null) return this.waterPresent === false;
+        if (this.info.waterFeed !== "tank") return false;
+        return !this.info.waterEnough || this.waterPresent === false;
+    }
+
+    private isControlFaultState(state: number | null): boolean {
+        return state !== null && (FAULT_BLOCKS[state] !== undefined || state === MACHINE_STATE.WARNING);
+    }
+
+    /**
+     * Queries the machine for a current status frame when control state is missing,
+     * stale, or still sitting in an exited tool/boot screen so switching tools does
+     * not refuse on an expired 15 s state timestamp.
+     */
+    async ensureFreshControlState(options?: {recheckFault?: boolean}): Promise<void> {
+        if (this.controlStateProbe !== null) return this.controlStateProbe;
+        const fresh = this.state !== null && STARTABLE.has(this.state)
+            && Date.now() - this.stateAt <= STATE_FRESH_MS;
+        if (fresh) return;
+        if (this.controlProbeBlocked(this.generation)) return;
+        const isFault = this.isControlFaultState(this.state);
+        const expiredFault = isFault
+            && (options?.recheckFault === true || this.faultClearedByWaterEvent || Date.now() - this.stateAt > STATE_FRESH_MS);
+        const passiveWaitOnly = this.state === MACHINE_STATE.DISPENSING && !this.controlStateSeen;
+        const canProbe = this.state === null
+            || STARTABLE.has(this.state)
+            || Machine.TOOL_IDLE_OR_BOOT_STATES.has(this.state)
+            || (this.controlStateSeen && (
+                this.state === MACHINE_STATE.DISPENSING
+                || this.state === MACHINE_STATE.STARTING
+                || this.state === MACHINE_STATE.BREWING_SUB
+            ))
+            || expiredFault;
+        if (!canProbe && !passiveWaitOnly) return;
+
+        const generation = this.generation;
+        const probeOp = {generation};
+        const finish = this.beginOrdinaryOperation(probeOp);
+        const check = () => {
+            if (this.controlProbeBlocked(generation, probeOp)) {
+                throw new ControlOperationError("The machine state probe was superseded.");
+            }
+        };
+        const isFresh = () => this.state !== null && STARTABLE.has(this.state)
+            && Date.now() - this.stateAt <= STATE_FRESH_MS;
+        let probe!: Promise<void>;
+        probe = (async () => {
+            const abort = new AbortController();
+            let sent8022 = false;
+            let armReplyTimer!: () => void;
+            const waitUntilReady = new Promise<void>((resolve) => {
+                let done = false;
+                let sawNonStartableAfter8022 = false;
+                let homeTimer: ReturnType<typeof setTimeout> | null = null;
+                let timer: ReturnType<typeof setTimeout> | null = null;
+                const finishWait = () => {
+                    if (done) return;
+                    done = true;
+                    if (homeTimer !== null) clearTimeout(homeTimer);
+                    if (timer !== null) clearTimeout(timer);
+                    offFrame();
+                    offLink();
+                    offPhase();
+                    abort.signal.removeEventListener("abort", finishWait);
+                    resolve();
+                };
+                armReplyTimer = () => {
+                    if (done || timer !== null) return;
+                    timer = setTimeout(finishWait, this.stateReplyMs);
+                    timer.unref?.();
+                };
+                const offFrame = this.onFrame((direction, frame, parsed) => {
+                    if (direction !== "received" || generation !== this.generation) return;
+                    if (parsed.kind === "status" && STARTABLE.has(parsed.state)) {
+                        finishWait();
+                        return;
+                    }
+                    if (parsed.kind === "status" && !STARTABLE.has(parsed.state)) {
+                        if (sent8022) sawNonStartableAfter8022 = true;
+                        if (homeTimer !== null) {
+                            clearTimeout(homeTimer);
+                            homeTimer = null;
+                            finishWait();
+                        }
+                        return;
+                    }
+                    if (!sent8022 || parsed.kind !== "event" || parsed.code !== 8022) return;
+                    if (this.state !== null && STARTABLE.has(this.state)) {
+                        // Studio V12.0D.500 replies to 8022 with event 8022 (and no 0x57) when already at home.
+                        this.stateAt = Date.now();
+                        finishWait();
+                        return;
+                    }
+                    const carriedHome = frame.length === 28 && STARTABLE.has(frame[25]);
+                    const allowCarriedHome = this.state === null
+                        || this.controlStateSeen
+                        || Machine.TOOL_IDLE_OR_BOOT_STATES.has(this.state);
+                    if (!sawNonStartableAfter8022 && allowCarriedHome && carriedHome
+                        && !this.isControlFaultState(this.state) && homeTimer === null) {
+                        homeTimer = setTimeout(() => {
+                            const stillAllowed = this.state === null
+                                || this.controlStateSeen
+                                || Machine.TOOL_IDLE_OR_BOOT_STATES.has(this.state);
+                            if (generation === this.generation && !done && !sawNonStartableAfter8022
+                                && stillAllowed && !this.isControlFaultState(this.state)
+                                && !this.controlProbeBlocked(generation, probeOp)) {
+                                this.state = frame[25];
+                                this.stateAt = Date.now();
+                                this.controlStateSeen = false;
+                                this.recentControlPurpose = null;
+                            }
+                            finishWait();
+                        }, Math.min(800, this.stateReplyMs));
+                        homeTimer.unref?.();
+                    }
+                });
+                const abortIfSuperseded = () => {
+                    if (this.controlProbeBlocked(generation, probeOp)) finishWait();
+                };
+                const offLink = this.onLink(abortIfSuperseded);
+                const offPhase = this.onPhase(abortIfSuperseded);
+                abort.signal.addEventListener("abort", finishWait, {once: true});
+            });
+            const onAbort = () => abort.abort();
+            try {
+                if (passiveWaitOnly) {
+                    this.controlStateAbort = onAbort;
+                    armReplyTimer();
+                } else {
+                    check();
+                    if (this.frameGapMs > 0 && this.lastControlTxAt > 0) {
+                        await this.waitControlFrameGap(generation, probeOp, abort.signal, check, isFresh, true);
+                    }
+                    if (isFresh()) { abort.abort(); await waitUntilReady; return; }
+                    const refreshInfoForWater = options?.recheckFault === true
+                        && (isFault || this.hasLowWaterTank());
+                    if (!this.sessionIsFresh() || refreshInfoForWater || this.state === MACHINE_STATE.WARNING) {
+                        await this.writeFrame(buildType1(8100, [185, 1]), check);
+                        this.lastHandshakeAt = Date.now();
+                        this.lastControlTxAt = Date.now();
+                        check();
+                        if (this.frameGapMs > 0) {
+                            await this.waitControlFrameGap(generation, probeOp, abort.signal, check, isFresh, true);
+                        }
+                        if (isFresh()) { abort.abort(); await waitUntilReady; return; }
+                    }
+                    check();
+                    this.controlStateAbort = onAbort;
+                    sent8022 = true;
+                    armReplyTimer();
+                    await this.writeFrame(buildType1(8022), check);
+                    this.lastControlTxAt = Date.now();
+                }
+                await waitUntilReady;
+            } catch {
+                abort.abort();
+                // Caller falls through to acquireControlSession, which surfaces any refusal.
+            } finally {
+                if (this.controlStateAbort === onAbort) this.controlStateAbort = null;
+                finish();
+                if (this.controlStateProbe === probe) this.controlStateProbe = null;
+            }
+        })();
+        this.controlStateProbe = probe;
+        return probe;
+    }
+
+    private async waitControlFrameGap(
+        generation: number,
+        ignoreOp: {generation: number} | undefined,
+        signal: AbortSignal | undefined,
+        check: () => void,
+        shouldResolveEarly?: () => boolean,
+        resolveOnAbort = false
+    ): Promise<void> {
+        check();
+        if (this.frameGapMs <= 0 || this.lastControlTxAt <= 0) return;
+        const remaining = this.frameGapMs - (Date.now() - this.lastControlTxAt);
+        if (remaining <= 0) return;
+        await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            const cleanup = () => {
+                clearTimeout(timer);
+                offNotify();
+                offLink();
+                offPhase();
+                signal?.removeEventListener("abort", onAbort);
+                if (this.controlStateAbort === checkInterrupted) this.controlStateAbort = null;
+            };
+            const finishResolve = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve();
+            };
+            const finishReject = (error: Error) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                reject(error);
+            };
+            const onAbort = () => {
+                if (resolveOnAbort) finishResolve();
+                else finishReject(new ControlOperationError("Control open cancelled before attachment."));
+            };
+            const checkInterrupted = () => {
+                if (generation !== this.generation || !this.isConnected()) {
+                    finishReject(new ControlOperationError("The machine connection changed."));
+                    return;
+                }
+                if (this.controlProbeBlocked(generation, ignoreOp)) {
+                    finishReject(new ControlOperationError("The machine state probe was superseded."));
+                }
+            };
+            const offNotify = shouldResolveEarly
+                ? this.onNotification((parsed) => {
+                    if (parsed.kind === "status" && STARTABLE.has(parsed.state) && shouldResolveEarly()) {
+                        finishResolve();
+                    }
+                })
+                : () => {};
+            const offLink = this.onLink(checkInterrupted);
+            const offPhase = this.onPhase(checkInterrupted);
+            this.controlStateAbort = checkInterrupted;
+            signal?.addEventListener("abort", onAbort, {once: true});
+            const timer = setTimeout(finishResolve, remaining);
+            timer.unref?.();
+        });
+        check();
+    }
+
+    /**
+     * Checks tank water availability before entering Pour so a low or empty tank
+     * does not trigger `+WATER` (`0x0C`) on hardware during tool entry (`8007`).
+     * Refreshes stale/low vitals once when needed so refilling before Retry recovers cleanly.
+     */
+    async ensurePourWaterForControl(signal?: AbortSignal, infoAlreadyFresh = false): Promise<void> {
+        if (signal?.aborted) throw new ControlOperationError("Control open cancelled before attachment.");
+        if (this.state === MACHINE_STATE.NO_WATER
+            || (this.state === MACHINE_STATE.WARNING && this.hasLowWaterTank())) {
+            throw new ControlOperationError(NO_WATER_CONTROL_MESSAGE);
+        }
+        if (this.state === MACHINE_STATE.NO_BEANS) {
+            throw new ControlOperationError(NO_BEANS_CONTROL_MESSAGE);
+        }
+        if (this.info === null || this.info.waterFeed !== "tank") return;
+        if (this.info.waterEnough && this.waterPresent !== false) return;
+        if (infoAlreadyFresh) {
+            throw new ControlOperationError(LOW_WATER_POUR_MESSAGE);
+        }
+
+        const generation = this.generation;
+        const guard = (ignoreOp?: {generation: number}) => {
+            if (signal?.aborted) throw new ControlOperationError("Control open cancelled before attachment.");
+            if (generation !== this.generation || !this.isConnected()) {
+                throw new ControlOperationError("The machine connection changed.");
+            }
+            if (this.controlProbeBlocked(generation, ignoreOp)) {
+                throw new ControlOperationError("The machine is busy or unavailable for controls.");
+            }
+        };
+        guard();
+        await this.waitControlFrameGap(generation, undefined, signal, () => guard());
+        const op = {generation};
+        const finish = this.beginOrdinaryOperation(op);
+        try {
+            await this.askInfo(
+                () => guard(op),
+                async (frame) => {
+                    await this.writeFrame(frame, () => guard(op));
+                    if (generation === this.generation) this.lastControlTxAt = Date.now();
+                },
+                signal
+            );
+        } finally {
+            finish();
+        }
+        if (signal?.aborted) throw new ControlOperationError("Control open cancelled before attachment.");
+        if (generation !== this.generation || !this.isConnected()) {
+            throw new ControlOperationError("The machine connection changed.");
+        }
+        if (this.state === MACHINE_STATE.NO_WATER
+            || (this.state === MACHINE_STATE.WARNING && this.hasLowWaterTank())) {
+            throw new ControlOperationError(NO_WATER_CONTROL_MESSAGE);
+        }
+        if (this.state === MACHINE_STATE.NO_BEANS) {
+            throw new ControlOperationError(NO_BEANS_CONTROL_MESSAGE);
+        }
+        if (this.info?.waterFeed === "tank" && (!this.info.waterEnough || this.waterPresent === false)) {
+            throw new ControlOperationError(LOW_WATER_POUR_MESSAGE);
+        }
+    }
+
+    get controlStateConfirmed(): boolean {
+        return this.controlStateSeen;
+    }
+
     acquireControlSession(identity: ControlIdentity, purpose: ControlPurpose): ControlSession {
         return this.acquireControlLease(identity, purpose);
+    }
+
+    /** Acquires a non-moving exit lease while the machine is idle on an open tool screen (`0x02`/`0x04`/`0x05`/`0x03`). */
+    acquireIdleExitSession(identity: ControlIdentity): ControlSession {
+        return this.acquireControlLease(identity, "exit");
     }
 
     private acquireControlLease(
@@ -388,7 +722,7 @@ export default class Machine {
             listeners.forEach((listener) => listener(error));
             this.announceLink();
         };
-        const assertAvailable = (requireNormal: boolean) => {
+        const assertAvailable = (requireNormal: boolean, atAcquisition = true) => {
             if (this.backgrounded || this.slotSession !== null
                 || this.slotStore?.read(pinned.deviceId).journal != null
                 || this.unsettledCommand
@@ -396,12 +730,38 @@ export default class Machine {
                 || isActiveBrewPhase(this.phase) || this.phase.name === "lostContact") {
                 refuse("The machine is busy or unavailable for controls.");
             }
-            if (requireNormal && (this.state === null || !STARTABLE.has(this.state)
-                || Date.now() - this.stateAt > STATE_FRESH_MS)) {
-                refuse("Controls require a fresh known normal machine state.");
+            if (!requireNormal) return;
+            const refuseNonNormal = (): never => {
+                if (this.state === MACHINE_STATE.NO_WATER) return refuse(NO_WATER_CONTROL_MESSAGE);
+                if (this.state === MACHINE_STATE.NO_BEANS) return refuse(NO_BEANS_CONTROL_MESSAGE);
+                if (this.hasLowWaterTank() && (
+                    this.state === null
+                    || this.state === MACHINE_STATE.WARNING
+                    || Machine.TOOL_IDLE_OR_BOOT_STATES.has(this.state)
+                )) {
+                    return refuse(NO_WATER_CONTROL_MESSAGE);
+                }
+                if (this.state === MACHINE_STATE.WARNING) return refuse(MACHINE_WARNING_CONTROL_MESSAGE);
+                return refuse("Controls require a fresh known normal machine state.");
+            };
+            if (!atAcquisition && (purpose === "grind" || purpose === "pour")) {
+                const toolReadyState = purpose === "grind" ? 0x02 : 0x03;
+                if (this.state === null || (!STARTABLE.has(this.state) && this.state !== toolReadyState)) {
+                    refuseNonNormal();
+                }
+                return;
+            }
+            if (this.state === null || !STARTABLE.has(this.state)
+                || (atAcquisition && Date.now() - this.stateAt > STATE_FRESH_MS)) {
+                refuseNonNormal();
             }
         };
-        assertAvailable(purpose !== "recovery" && !inspectionOnly);
+        assertAvailable(purpose !== "recovery" && purpose !== "exit" && !inspectionOnly, true);
+        if (purpose === "grind" || purpose === "pour" || purpose === "scale") {
+            this.recentControlPurpose = purpose;
+        } else if (purpose === "setting") {
+            this.recentControlPurpose = null;
+        }
         const check = () => {
             if (failure !== null) throw failure;
             const current = this.slotIdentity;
@@ -446,7 +806,10 @@ export default class Machine {
         let sent = false;
         const write = async (frame: Uint8Array, guard = check, beforeDispatch?: () => void) => {
             guard();
-            if (sent && this.frameGapMs > 0) {
+            const waitMs = !this.frameGapMs ? 0
+                : sent ? this.frameGapMs
+                    : this.lastControlTxAt > 0 ? Math.max(0, this.frameGapMs - (Date.now() - this.lastControlTxAt)) : 0;
+            if (waitMs > 0) {
                 await new Promise<void>((resolve, reject) => {
                     const onFailure = (error: Error) => {
                         clearTimeout(timer);
@@ -456,7 +819,7 @@ export default class Machine {
                     const timer = setTimeout(() => {
                         listeners.delete(onFailure);
                         resolve();
-                    }, this.frameGapMs);
+                    }, waitMs);
                     timer.unref?.();
                     listeners.add(onFailure);
                 });
@@ -464,6 +827,7 @@ export default class Machine {
             }
             sent = true;
             await this.writeFrame(frame, guard, beforeDispatch);
+            this.lastControlTxAt = Date.now();
             guard();
         };
         const sendFrame = async (frame: Uint8Array, guard = check, beforeDispatch?: () => void) => {
@@ -485,7 +849,7 @@ export default class Machine {
                     if (inspectionOnly) refuse("Nonmoving recovery permits inspection only.");
                     if (purpose === "recovery") refuse("Recovery cannot start tools or change settings.");
                     if (store.snapshot.error !== null) throw store.snapshot.error;
-                    if (purpose === "setting") assertAvailable(true);
+                    if (purpose === "setting") assertAvailable(true, false);
                 };
                 await sendFrame(frame, guard, beforeDispatch);
             }),
@@ -509,7 +873,7 @@ export default class Machine {
                 if (inspectionOnly) refuse("Nonmoving recovery permits inspection only.");
                 if (purpose !== "pour") refuse("Only a fresh pour session can prepare a pour.");
                 if (store.snapshot.error !== null) throw store.snapshot.error;
-                assertAvailable(true);
+                assertAvailable(true, false);
                 // The caller supplies a qualified actual-source reading. The
                 // info frame's waterFeed field is not that qualification.
                 if (source !== "tap" && (source !== "tank" || !this.infoIsFresh()
@@ -521,7 +885,7 @@ export default class Machine {
                 check();
                 if (inspectionOnly) refuse("Nonmoving recovery permits inspection only.");
                 if (purpose !== "grind" && purpose !== "pour") refuse("Only grind or pour can reserve a possible start.");
-                assertAvailable(true);
+                assertAvailable(true, false);
                 store.reserve({version: 1, ...pinned, tool: purpose as "grind" | "pour"});
                 check();
             },
@@ -593,12 +957,15 @@ export default class Machine {
 
     setAppState(state: string | null): void {
         this.backgrounded = state !== "active";
-        if (this.backgrounded) this.slotSession?.invalidate(
-            new Error("Easy Mode writing stopped because the app entered the background.")
-        );
-        if (this.backgrounded) this.controlSession?.invalidate(
-            new ControlOperationError("Machine controls stopped because the app entered the background.")
-        );
+        if (this.backgrounded) {
+            this.controlStateAbort?.();
+            this.slotSession?.invalidate(
+                new Error("Easy Mode writing stopped because the app entered the background.")
+            );
+            this.controlSession?.invalidate(
+                new ControlOperationError("Machine controls stopped because the app entered the background.")
+            );
+        }
     }
 
     assertCanForgetDevice(deviceId: string): void {
@@ -610,8 +977,7 @@ export default class Machine {
         }
     }
 
-    private beginOrdinaryOperation(): () => void {
-        const operation = {generation: this.generation};
+    private beginOrdinaryOperation(operation: {generation: number} = {generation: this.generation}): () => void {
         this.ordinaryOperations.add(operation);
         return () => { this.ordinaryOperations.delete(operation); };
     }
@@ -697,6 +1063,7 @@ export default class Machine {
             }
         };
         this.slotSession = {token, invalidate};
+        this.recentControlPurpose = null;
         return {
             restartFromBeginning: journal !== null && options?.restart === true,
             validateFrames: (frames) => {
@@ -870,6 +1237,8 @@ export default class Machine {
      * never commit one the user has already walked away from.
      */
     private pendingCommit: Uint8Array | null = null;
+    /** The last recipe uploaded in this run of the app, for `noteUpload`. */
+    private lastUpload: {summary: string; at: number; deviceId: string | null} | null = null;
 
     /**
      * Whether this brew's commit frame has gone out.
@@ -972,11 +1341,20 @@ export default class Machine {
         }
     }
 
-    scan(decide?: ScanDecider, seconds?: number): Promise<FoundMachine[]> {
-        // Called bare when nothing is asked for, exactly as it always was.
-        return decide === undefined && seconds === undefined
-            ? this.transport.scan()
-            : this.transport.scan(seconds, decide);
+    async scan(decide?: ScanDecider, seconds?: number): Promise<FoundMachine[]> {
+        try {
+            // Called bare when nothing is asked for, exactly as it always was.
+            const found = await (decide === undefined && seconds === undefined
+                ? this.transport.scan()
+                : this.transport.scan(seconds, decide));
+            const heard = this.transport.lastScanHeard;
+            this.note(`scan heard ${found.length} xBloom`
+                + (heard === undefined ? "" : ` among ${heard} Bluetooth devices`));
+            return found;
+        } catch (e) {
+            this.note(`scan failed — ${e instanceof Error ? e.message : String(e)}`);
+            throw e;
+        }
     }
 
     /** What the radio last heard the machine call itself. Delegated, not stored:
@@ -1057,10 +1435,12 @@ export default class Machine {
         // has to land, so its failure is worth a line of its own.
         // Listening before the handshake: the machine sends its vitals by
         // itself right after acknowledging it, and nothing else asks for them.
-        const heard = await this.waitForAnyInfo();
+        const abort = new AbortController();
+        const answered = this.waitForAnyInfo(abort.signal);
         try {
             await this.shakeHands();
         } catch (e) {
+            abort.abort();
             this.note(`handshake not sent — ${(e as Error).message}`);
             throw e;
         }
@@ -1072,6 +1452,7 @@ export default class Machine {
         // on V12.0D.500 a bare request is ignored (2026-10-19), and a second
         // handshake would beep twice for one connect. A machine that stays
         // quiet is asked once more, with a handshake, at the first BREW.
+        const heard = await answered;
         if (!heard && this.info === null) this.note("machine did not say how it is doing");
         if (generation !== this.generation) throw new Error("Connection was superseded.");
     }
@@ -1111,6 +1492,44 @@ export default class Machine {
         return this.info !== null;
     }
 
+    /** Wait until a matching notification arrives, the connection generation changes, or timeout/abort elapses. */
+    private waitForNotification<T>(
+        timeoutMs: number,
+        fallback: T,
+        match: (parsed: Notification) => T | undefined,
+        signal?: AbortSignal
+    ): Promise<T> {
+        if (signal?.aborted) return Promise.resolve(fallback);
+        const generation = this.generation;
+        return new Promise((resolve) => {
+            let done = false;
+            const finish = (value: T): void => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                offNotify();
+                offLink();
+                signal?.removeEventListener("abort", onAbort);
+                resolve(value);
+            };
+            const onAbort = () => finish(fallback);
+            const offNotify = this.onNotification((parsed) => {
+                if (generation !== this.generation) {
+                    finish(fallback);
+                    return;
+                }
+                const matched = match(parsed);
+                if (matched !== undefined) finish(matched);
+            });
+            const offLink = this.onLink(() => {
+                if (generation !== this.generation) finish(fallback);
+            });
+            signal?.addEventListener("abort", onAbort, {once: true});
+            const timer = setTimeout(() => finish(fallback), timeoutMs);
+            timer.unref?.();
+        });
+    }
+
     /**
      * Wait for the next info frame (any info frame).
      *
@@ -1122,19 +1541,9 @@ export default class Machine {
      *
      * @returns whether the machine answered before the window closed.
      */
-    private waitForAnyInfo(): Promise<boolean> {
-        return new Promise((resolve) => {
-            const finish = (answered: boolean): void => {
-                clearTimeout(timer);
-                off();
-                resolve(answered);
-            };
-            const off = this.onNotification((parsed) => {
-                if (parsed.kind === "info") finish(true);
-            });
-            const timer = setTimeout(() => finish(false), this.infoWaitMs);
-            timer.unref?.();
-        });
+    private waitForAnyInfo(signal?: AbortSignal): Promise<boolean> {
+        return this.waitForNotification(this.infoWaitMs, false,
+            (parsed) => (parsed.kind === "info" ? true : undefined), signal);
     }
 
     /**
@@ -1194,32 +1603,45 @@ export default class Machine {
         }
     }
 
-    private async askInfo(check?: () => void, write?: (frame: Uint8Array) => Promise<void>): Promise<boolean> {
+    private async askInfo(
+        check?: () => void,
+        write?: (frame: Uint8Array) => Promise<void>,
+        signal?: AbortSignal
+    ): Promise<boolean> {
         check?.();
         const generation = this.generation;
         const infoBeforeRequest = this.info;
         // Listening before the handshake, not after: the info can arrive
         // inside the write, since the radio delivers on its own thread.
-        const answered = this.waitForAnyInfo();
+        const abort = new AbortController();
+        const onOuterAbort = () => abort.abort();
+        signal?.addEventListener("abort", onOuterAbort, {once: true});
+        if (signal?.aborted) abort.abort();
+        const answered = this.waitForAnyInfo(abort.signal);
         try {
-            if (write === undefined) await this.shakeHands();
-            else {
-                await write(buildType1(8100, [185, 1]));
-                check?.();
-                this.lastHandshakeAt = Date.now();
+            try {
+                if (write === undefined) await this.shakeHands();
+                else {
+                    await write(buildType1(8100, [185, 1]));
+                    check?.();
+                    this.lastHandshakeAt = Date.now();
+                }
+            } catch (error) {
+                if (check !== undefined) throw error;
+                if (generation !== this.generation) throw error;
+                // A handshake the radio would not carry is not a reason to abandon
+                // what the caller was doing. The brew decides on what it last
+                // heard, and fails on its own first frame if the radio is gone.
+                return false;
             }
-        } catch (error) {
-            if (check !== undefined) throw error;
-            if (generation !== this.generation) throw error;
-            // A handshake the radio would not carry is not a reason to abandon
-            // what the caller was doing. The brew decides on what it last
-            // heard, and fails on its own first frame if the radio is gone.
-            return false;
+            check?.();
+            const result = await answered || this.info !== infoBeforeRequest;
+            check?.();
+            return result;
+        } finally {
+            signal?.removeEventListener("abort", onOuterAbort);
+            abort.abort();
         }
-        check?.();
-        const result = await answered || this.info !== infoBeforeRequest;
-        check?.();
-        return result;
     }
 
     async disconnect(): Promise<void> {
@@ -1273,7 +1695,12 @@ export default class Machine {
         this.assertOrdinaryOperation();
         // Native acceptance is not completion of a standalone console action.
         // Keep slots out until a fresh terminal state or a new connection.
-        if (!isActiveBrewPhase(this.phase)) this.unsettledCommand = true;
+        if (!isActiveBrewPhase(this.phase)) {
+            this.unsettledCommand = true;
+            this.controlStateSeen = false;
+            this.recentControlPurpose = null;
+            this.controlStateAbort?.();
+        }
         const finish = this.beginOrdinaryOperation();
         try {
             await this.writeFrame(frame);
@@ -1366,12 +1793,27 @@ export default class Machine {
         if (parsed.kind === "status") {
             this.state = parsed.state;
             this.stateAt = Date.now();
-            if (STARTABLE.has(parsed.state)) this.unsettledCommand = false;
+            this.faultClearedByWaterEvent = false;
+            if (STARTABLE.has(parsed.state)) {
+                this.unsettledCommand = false;
+                this.controlStateSeen = false;
+                this.recentControlPurpose = null;
+            } else if (this.controlSession !== null
+                || (parsed.state === MACHINE_STATE.DISPENSING && this.recentControlPurpose === "pour")) {
+                this.controlStateSeen = true;
+            }
             this.onState(parsed.state);
         }
         if (parsed.kind === "info") {
+            const wasWaterFaultOrLow = this.state === MACHINE_STATE.NO_WATER || this.hasLowWaterTank();
             this.info = parsed;
             this.infoAt = Date.now();
+            if ((this.state === MACHINE_STATE.NO_WATER || this.state === MACHINE_STATE.WARNING)
+                && wasWaterFaultOrLow
+                && (parsed.waterFeed !== "tank" || parsed.waterEnough)
+                && this.waterPresent !== false) {
+                this.faultClearedByWaterEvent = true;
+            }
             this.announceLink();
         }
         if (parsed.kind === "event" && parsed.code === EVENT.WATER_LOW
@@ -1379,6 +1821,10 @@ export default class Machine {
             // Kept whether or not a brew is running: it is the tank, and the
             // next brew's pre-flight is what reads it.
             this.waterPresent = parsed.value !== 0;
+            if (this.waterPresent
+                && (this.state === MACHINE_STATE.NO_WATER || this.state === MACHINE_STATE.WARNING)) {
+                this.faultClearedByWaterEvent = true;
+            }
         }
         if (parsed.kind === "event") this.onEvent(parsed.code, parsed.value);
         // Proof of life during the drawdown. Handled after the frame, so an
@@ -1435,6 +1881,7 @@ export default class Machine {
     }
 
     private setPhase(phase: BrewPhase): void {
+        if (isActiveBrewPhase(phase) || phase.name === "lostContact") this.controlStateAbort?.();
         if (phase.name === "sending") this.startupGrinderPosition = undefined;
         // The acknowledgement timer only asks one question — did the recipe
         // reach the machine? — and any phase other than `sending` has already
@@ -1616,6 +2063,7 @@ export default class Machine {
         // about its mode again if this send also goes nowhere.
         this.retriedInPro = false;
         this.pauseSent = false;
+        this.recentControlPurpose = null;
         // A CANCEL pressed while this attempt is still preparing must stop it
         // before the recipe goes out, not after.
         const ticket = this.cancelTicket;
@@ -1660,6 +2108,30 @@ export default class Machine {
         await this.brewOnce(recipe);
     }
 
+    /**
+     * Write down what is about to be sent, and what the machine was doing.
+     *
+     * Evidence only, for the report of a machine brewing the previous recipe
+     * (#251). `ARMED` means a recipe is loaded or a brew is paused and does not
+     * say which, so the state is recorded with its age and nothing is decided
+     * from it. The recipe's name stays out: this log gets pasted into public
+     * issues, and the shape is what has to match what was poured.
+     */
+    private noteUpload(recipe: Recipe): void {
+        const seconds = (from: number) => Math.round((Date.now() - from) / 1000);
+        const summary = `${recipe.isTea() ? "tea" : "coffee"} ${recipe.dosage} g, `
+            + `${recipe.pours.map((pour) => pour.volume).join("+")} ml`;
+        const state = this.state === null ? "unknown"
+            : `0x${this.state.toString(16).padStart(2, "0")} ${stateName(this.state)}, `
+                + `heard ${seconds(this.stateAt)} s ago`;
+        const before = this.lastUpload === null ? "none this session"
+            : `${this.lastUpload.summary}, ${seconds(this.lastUpload.at)} s ago`
+                + (this.lastUpload.deviceId === this.connectedId ? "" : " to another machine");
+        this.note(`uploading ${summary} (${this.autoStart ? "starts by itself" : "waits for start"})`
+            + ` — machine state ${state}; previous upload ${before}`);
+        this.lastUpload = {summary, at: Date.now(), deviceId: this.connectedId};
+    }
+
     private async brewOnce(recipe: Recipe): Promise<void> {
         this.assertOrdinaryOperation();
         const generation = this.generation;
@@ -1678,6 +2150,7 @@ export default class Machine {
             throw new Error(blocked.message);
         }
 
+        this.noteUpload(recipe);
         this.pourCount = recipe.pours.length;
         this.setPhase({name: "sending"});
 
@@ -1909,24 +2382,9 @@ export default class Machine {
      *
      * @returns the state reported, or null when none came in time.
      */
-    private waitForState(accept: (state: number) => boolean): Promise<number | null> {
-        const generation = this.generation;
-        return new Promise((resolve) => {
-            const finish = (state: number | null): void => {
-                clearTimeout(timer);
-                off();
-                resolve(state);
-            };
-            const off = this.onNotification((parsed) => {
-                if (generation !== this.generation) {
-                    finish(null);
-                    return;
-                }
-                if (parsed.kind === "status" && accept(parsed.state)) finish(parsed.state);
-            });
-            const timer = setTimeout(() => finish(null), this.stateReplyMs);
-            timer.unref?.();
-        });
+    private waitForState(accept: (state: number) => boolean, signal?: AbortSignal): Promise<number | null> {
+        return this.waitForNotification(this.stateReplyMs, null,
+            (parsed) => (parsed.kind === "status" && accept(parsed.state) ? parsed.state : undefined), signal);
     }
 
     /**
@@ -2520,6 +2978,13 @@ export default class Machine {
         // share.
         this.cancelling = null;
         this.userCancel = null;
+        this.controlStateAbort?.();
+        this.controlStateAbort = null;
+        this.controlStateProbe = null;
+        this.lastControlTxAt = 0;
+        this.controlStateSeen = false;
+        this.recentControlPurpose = null;
+        this.faultClearedByWaterEvent = false;
         this.state = null;
         this.stateAt = 0;
         // Last, so a listener reading `isConnected()` or `info` sees the link

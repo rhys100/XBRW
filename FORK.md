@@ -6,7 +6,7 @@ never goes into a branch meant for upstream.
 
 - Upstream: https://github.com/hessius/XBRW (`upstream`, branch `develop`)
 - Fork: https://github.com/rhys100/XBRW (`origin`)
-- Base of this build: upstream `develop` at `45631160` (19 Nov 2026 merge, after #298 and #299)
+- Base of this build: upstream release `v2.3.0` (`4b521d8c`, merged 27 Dec 2026)
 - The build before this one is kept at the tag `archive/ccc-main-2026-11-08` (`e0dce38`); before that `archive/ccc-main-2026-10-24` (`c0fd4b2`) and `archive/ccc-main-2026-10-23` (`5041763`)
 
 Each row says what the feature does, our pull request if there is one, what
@@ -25,7 +25,7 @@ Test files and docs are left out of the file lists.
 | Feature | What it does | Our PR | Upstream decision | ccc/main keeps ours | Files |
 |---|---|---|---|---|---|
 | Half-point ratios survive import (`fix/half-point-ratio-import`) | Import keeps xBloom's ratio (1:14.5) when the stages match it, instead of rounding it and refusing to brew. Saved rounded copies are repaired once. Also: Quick Edit steps a half-point ratio in halves, and a backup keeps a brew quick-edited away from one. | [#298](https://github.com/hessius/XBRW/pull/298) | Merged 12 Nov 2026 | Yes, upstream's copy | `library/recipeIdentity.ts`, `library/xbloomRecipeData.ts`, `library/XBloomRecipe.ts`, `library/halfPointRepair.ts`, `library/RecipeDatabase.ts`, `hooks/useRecipeLibrary.ts`, `library/backup.ts`, `components/QuickEditPanel.tsx`, `app/brew.tsx` |
-| Rail search opens the keyboard on the first tap (`fix/rail-search-autofocus`) | On Android the search field on a rail (roaster coffees, library, catalogue) took focus without a keyboard, so a second tap was needed. Android now also uses the native autoFocus. | [#301](https://github.com/hessius/XBRW/pull/301) | Open, sent 19 Nov 2026 | Yes, merged | `components/RailSearch.tsx` |
+| Rail search opens the keyboard on the first tap (`fix/rail-search-autofocus`) | On Android the search field on a rail (roaster coffees, library, catalogue) took focus without a keyboard, so a second tap was needed. Android now also uses the native autoFocus. | [#301](https://github.com/hessius/XBRW/pull/301) | Merged 19 Nov 2026 | Yes, upstream's copy | `components/RailSearch.tsx` |
 
 ## Fork-only (never offered)
 
@@ -40,6 +40,9 @@ Test files and docs are left out of the file lists.
 | Reorder the same bag size | A bag's REORDER opens the subscribed catalogue's buy link for the same size, else the coffee's page. | None (was in hessius's preview) | Never offered | Yes, on hessius's bag section | `components/BagManagement.tsx` |
 | Save as this dose | SAVE AS under the quick-edit explainer, in the editor and on the home sheet, writes the moved dose into the recipe (stages rescaled, bypass scaled by upstream's `scaleBypassForDose`). The editor writes at once only when nothing else waits for SAVE. | Was part of https://github.com/hessius/XBRW/pull/239 | Left out of #267, and #277 confirms no SAVE AS | Yes, rebuilt on #267's dose shortcuts | `library/quickEdit.ts` (`rescaleDose`, `recipeAtDose`, `canSaveDose`, `withoutDose`), `components/QuickEditPanel.tsx`, `app/editRecipe.tsx`, `app/index.tsx`, `hooks/useRecipeLibrary.ts` |
 | Own Android name and id | The Android app is named `XBRW++ CCC` with the package id `au.com.centralcoastcoffee.xbrwccc`, so it installs beside hessius's app (`com.hessius.xbrwplusplus`) and keeps its own data. The link schemes (`xbrw://`, `xbrecipewriter://`) are unchanged, so Android asks which app opens a link when both are installed. The iOS bundle id is untouched because no iOS build is made. On a merge from upstream, keep these two `app.json` lines. | None | Never offered | Yes | `app.json` (`name`, `android.package`), `app/__tests__/appearanceConfig.test.ts` |
+| Repairs a saved xBloom an older build pointed at another machine | An entry whose id reaches a machine with a different serial is unhooked, so that machine can be added, and its own machine takes the entry back by serial. Add a machine also lists an unsaved xBloom the app is connected to. | None (fork [PR 2](https://github.com/rhys100/XBRW/pull/2)) | Never offered | Yes | `hooks/useMachine.ts`, `library/machine/savedMachineSettings.ts`, `library/machine/savedMachines.ts` |
+| Lets another xBloom go after a stale-id rescan | With one machine saved, a rescan that hears an xBloom with a different serial disconnects from it and says to add it in Settings. Upstream's [#308](https://github.com/hessius/XBRW/pull/308) leaves it connected; a connected xBloom does not advertise, so Add a machine would not list it. Upstream's serial check in `rememberMachine` stays behind ours. | None for the disconnect | Never offered | Yes | `hooks/useMachine.ts` (`refuseAnotherMachine`) |
+| No Android claim on xbrw.app links | Upstream's app claims `https://xbrw.app/import`. The site's association file names his package and key, so this build leaves the claim out. | None | Never offered | Yes | `app.json` |
 | Home roaster tests order | Keeps the home roaster tests above upstream's machine switching block, which leaks into later tests. | None | Never offered | Yes | `app/__tests__/index.test.tsx` |
 
 ## Defaults this build changes
@@ -57,7 +60,7 @@ Left as upstream set them, on purpose:
 
 | Setting or gate | Upstream | Why it stays |
 |---|---|---|
-| Machine tools and settings (#284, #292): the Grind, Scale and Pour tools and the six setting editors | Gated by `controlCapabilities`; production profiles are empty, so no tool command is enabled. The #292 Machine Settings sheet (temperature and weight unit, brightness, water source) is shown when linked. | These write to a real machine and depend on his hardware qualification. Not ours to open. |
+| Machine tools and settings (#284, #292, #300, #302) | Since 2.3.0, Grind, Scale and Pour and the setting editors are on for a Studio with firmware V12.0D.500 only, through `controlCapabilities`. | These run a real grinder and water and depend on his hardware qualification. We follow his gate and do not widen it. |
 | xBloom Collective built-in feed (our https://github.com/hessius/XBRW/pull/278, via #281) | Hidden unless `EXPO_PUBLIC_XBLOOM_FEED_URL` is set | The endpoint returned 404 on 8 Nov 2026 at both `xbrw.app` and `xbrwplusplus.vercel.app`, so there is nothing to turn on yet. Once it is deployed, this is a build variable. |
 | `showRecipeCardPhotos` | off | Not new in this round, and #277, #283 and #286 add no switch for it. Worth asking the owner: our pictures-by-default request was never taken. |
 | `beanconquerorHandoff` | on | Upstream turned it on by default in #299; we follow. |
