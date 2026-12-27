@@ -65,7 +65,7 @@ describe("buildEnvelope", () => {
         const envelope = buildEnvelope(brew(), samples);
 
         expect(envelope.v).toBe(1);
-        expect(envelope.app).toEqual({name: "XBRW++", version: appConfig.expo.version});
+        expect(envelope.app).toEqual({name: "XBRW++ CCC", version: appConfig.expo.version});
         expect(envelope.brew).toMatchObject({
             date: "2026-09-19T07:41:03.852Z",
             doseIn: {value: 15, unit: "g"},
